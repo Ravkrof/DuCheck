@@ -1,0 +1,13 @@
+# Pinned lower bounds chosen for Python 3.14.3 compatibility.
+# `passlib` was removed in favor of bcrypt directly (passlib imports the
+# `crypt` module which was removed in Python 3.13).
+# `python-jose` was replaced with PyJWT for the same longevity reasons.
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.6
+python-multipart>=0.0.9
+pandas>=2.2.3
+numpy>=2.1.0
+pydantic>=2.9.2
+bcrypt>=4.2.0
+PyJWT>=2.9.0
+email-validator>=2.2.0

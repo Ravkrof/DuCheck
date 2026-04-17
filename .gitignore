@@ -1,0 +1,12 @@
+backend/.venv/
+backend/__pycache__/
+backend/logs/
+backend/ducheck.db
+backend/.jwt_secret
+backend/uploads/
+backend/global_vendor_exclusions.csv
+backend/assets/ir-logo.svg
+sample_data/
+frontend/node_modules/
+.DS_Store
+*.pyc
