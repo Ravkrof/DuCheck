@@ -84,7 +84,7 @@ async def global_exc_handler(request, exc):
 # Optionally serve the built React app if the frontend has been compiled
 FRONT_BUILD = BACKEND_DIR.parent / "frontend" / "dist"
 if FRONT_BUILD.is_dir():
-    app.mount("/static", StaticFiles(directory=str(FRONT_BUILD / "assets")), name="front-assets")
+    app.mount("/app-assets", StaticFiles(directory=str(FRONT_BUILD / "app-assets")), name="front-assets")
 
     @app.get("/")
     def serve_index():

@@ -42,6 +42,10 @@ export const api = {
   me: () => request('/api/auth/me'),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   registerUser: (body) => request('/api/auth/register', { method: 'POST', body }),
+  changePassword: (current_password, new_password) =>
+    request('/api/auth/change-password', { method: 'POST', body: { current_password, new_password } }),
+  listUsers: () => request('/api/auth/users'),
+  deleteUser: (id) => request(`/api/auth/users/${id}`, { method: 'DELETE' }),
 
   previewFiles: (formData) => request('/api/files/preview', { method: 'POST', body: formData, isForm: true }),
   processFiles: (formData) => request('/api/files/process', { method: 'POST', body: formData, isForm: true }),

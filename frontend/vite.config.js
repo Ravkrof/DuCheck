@@ -10,5 +10,5 @@ export default defineConfig({
       '/assets': 'http://localhost:8000',
     },
   },
-  build: { outDir: 'dist', sourcemap: false },
+  build: { outDir: 'dist', assetsDir: 'app-assets', sourcemap: false },
 });

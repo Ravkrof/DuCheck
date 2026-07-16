@@ -7,5 +7,6 @@ backend/uploads/
 backend/global_vendor_exclusions.csv
 sample_data/
 frontend/node_modules/
+frontend/dist/
 .DS_Store
 *.pyc

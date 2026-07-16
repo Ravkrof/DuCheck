@@ -11,6 +11,8 @@ The business rules (all 6 named rules — `Rule_1` .. `Rule_6`) and every existi
 Authentication & logging
 - JWT-based login (bcrypt password hashing)
 - Default admin seeded on first run (`admin / admin123` — change after install)
+- Self-service password change for any logged-in user, from the Account page
+- Admin-only Users page for creating and deleting accounts (with safeguards against deleting yourself or the last remaining admin)
 - Append-only audit log of all user actions, viewable in-app and stored in SQLite
 
 Upload & detection
@@ -168,6 +170,9 @@ POST /api/auth/login                  -> { access_token, user }
 GET  /api/auth/me
 POST /api/auth/logout
 POST /api/auth/register               (admin only)
+POST /api/auth/change-password        -> change your own password
+GET  /api/auth/users                  (admin only) -> list all accounts
+DELETE /api/auth/users/{user_id}      (admin only) -> delete an account
 
 POST /api/files/preview   (multipart) -> file details
 POST /api/files/process   (multipart) -> creates new active session
