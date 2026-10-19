@@ -22,7 +22,7 @@ import io
 import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -39,7 +39,7 @@ ROLE_OPTIONS = {"", "Maker", "Checker"}
 # comparison, text columns do substring match.
 _COLUMN_SPECS: Dict[str, Dict[str, str]] = {
     "id":                       {"sql": "id",                       "type": "number"},
-    "row_index":                {"sql": "row_index",                "type": "number"},
+    "file_id":                  {"sql": "file_id",                  "type": "number"},
     "group_id":                 {"sql": "group_id",                 "type": "number"},
     "action":                   {"sql": "action",                   "type": "text"},
     "role":                     {"sql": "role",                     "type": "text"},
@@ -58,6 +58,8 @@ _COLUMN_SPECS: Dict[str, Dict[str, str]] = {
     "payment_amount":           {"sql": "payment_amount",           "type": "number"},
     "source_file_name":         {"sql": "source_file_name",         "type": "text"},
     "gin_num":                  {"sql": "gin_num",                  "type": "text"},
+    "uploaded_by_name":         {"sql": "uploaded_by_name",         "type": "text"},
+    "uploaded_at":              {"sql": "uploaded_at",              "type": "text"},
     "updated_at":               {"sql": "updated_at",               "type": "text"},
     "version":                  {"sql": "version",                  "type": "number"},
 }
@@ -68,15 +70,6 @@ _MAX_PAGE_SIZE = 2000
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _get_active_session_id() -> Optional[int]:
-    with db_read() as conn:
-        row = conn.execute(
-            "SELECT id FROM upload_sessions WHERE is_active = 1 "
-            "ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-    return int(row["id"]) if row else None
-
-
 _NUMERIC_OPERATORS = ("<=", ">=", "!=", "==", "<>", "=", "<", ">")
 
 
@@ -211,7 +204,6 @@ class ColumnFilter(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    session_id: Optional[int] = None
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=_DEFAULT_PAGE_SIZE, ge=1, le=_MAX_PAGE_SIZE)
     sort_by: Optional[str] = "group_id"
@@ -221,7 +213,6 @@ class QueryRequest(BaseModel):
 
 
 class QueryResponse(BaseModel):
-    session_id: Optional[int]
     page: int
     page_size: int
     total: int
@@ -250,54 +241,29 @@ class BulkEditResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
-@router.get("/active")
-def get_active_session(user: CurrentUser = Depends(get_current_user)):
-    """Return metadata about the active session — **without** the records
-    themselves. The grid fetches records via `/query` so we never ship
-    thousands of rows we don't need."""
-    sid = _get_active_session_id()
-    if sid is None:
-        return {"session": None, "sources": [], "totals": None}
-
+@router.get("/summary")
+def get_summary(user: CurrentUser = Depends(get_current_user)):
+    """Counts for the shared dataset — **without** the records themselves.
+    The grid fetches records via `/query` so we never ship thousands of
+    rows we don't need."""
     with db_read() as conn:
-        session = conn.execute(
-            "SELECT id, created_at, created_by, label, total_records, duplicate_count "
-            "FROM upload_sessions WHERE id = ?",
-            (sid,),
-        ).fetchone()
-        sources = conn.execute(
-            "SELECT filename, source_name, record_count, column_count, size_bytes, uploaded_at "
-            "FROM source_files WHERE session_id = ? ORDER BY id",
-            (sid,),
-        ).fetchall()
         totals_row = conn.execute(
             "SELECT COUNT(*) AS duplicates, "
-            "       SUM(CASE WHEN action = 'Positive' THEN 1 ELSE 0 END) AS positive, "
-            "       SUM(CASE WHEN action = 'False Positive' THEN 1 ELSE 0 END) AS false_positive, "
-            "       SUM(CASE WHEN action = 'Below Threshold' THEN 1 ELSE 0 END) AS below_threshold "
-            "  FROM duplicate_records WHERE session_id = ?",
-            (sid,),
+            "       COALESCE(SUM(CASE WHEN action = 'Positive' THEN 1 ELSE 0 END), 0) AS positive, "
+            "       COALESCE(SUM(CASE WHEN action = 'False Positive' THEN 1 ELSE 0 END), 0) AS false_positive, "
+            "       COALESCE(SUM(CASE WHEN action = 'Below Threshold' THEN 1 ELSE 0 END), 0) AS below_threshold "
+            "  FROM duplicate_records"
         ).fetchone()
-
-    return {
-        "session": dict(session) if session else None,
-        "sources": [dict(s) for s in sources],
-        "totals": dict(totals_row) if totals_row else None,
-    }
+        files = conn.execute("SELECT COUNT(*) FROM uploaded_files").fetchone()[0]
+        records = conn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
+    return {"files": int(files), "records": int(records), "totals": dict(totals_row)}
 
 
 @router.post("/query", response_model=QueryResponse)
 def query_duplicates(req: QueryRequest, user: CurrentUser = Depends(get_current_user)):
     """Paginated, filtered, sorted duplicate records for the grid."""
-    sid = req.session_id or _get_active_session_id()
-    if sid is None:
-        return QueryResponse(
-            session_id=None, page=1, page_size=req.page_size,
-            total=0, total_filtered=0, rows=[],
-        )
-
-    where_sql = ["session_id = ?"]
-    where_params: List[Any] = [sid]
+    where_sql = ["1 = 1"]
+    where_params: List[Any] = []
 
     # Column filters
     for col_key, cf in req.filters.items():
@@ -319,13 +285,13 @@ def query_duplicates(req: QueryRequest, user: CurrentUser = Depends(get_current_
             "broken_rules", "broken_rules_with_source", "business_unit",
             "unique_invoice_id", "invoice_number", "invoice_date",
             "vendor_number", "payment_id", "payment_date",
-            "source_file_name", "gin_num",
+            "source_file_name", "gin_num", "uploaded_by_name",
         ]
         frags = [f"LOWER(COALESCE({c}, '')) LIKE ?" for c in text_cols]
         # Numeric-looking global searches also match the stringified amounts
-        # and row/group ids.
+        # and record/group ids.
         frags.extend([
-            "CAST(row_index AS TEXT) LIKE ?",
+            "CAST(id AS TEXT) LIKE ?",
             "CAST(group_id AS TEXT) LIKE ?",
             "CAST(invoice_amount AS TEXT) LIKE ?",
             "CAST(payment_amount AS TEXT) LIKE ?",
@@ -342,42 +308,39 @@ def query_duplicates(req: QueryRequest, user: CurrentUser = Depends(get_current_
     sort_sql_col = _COLUMN_SPECS[sort_key]["sql"]
     sort_dir = "DESC" if str(req.sort_dir).lower() == "desc" else "ASC"
 
-    # When sorting by anything other than group_id/row_index, keep rows from
-    # the same group together as a secondary key so the visual layout stays
+    # When sorting by anything other than group_id/id, keep rows from the
+    # same group together as a secondary key so the visual layout stays
     # consistent with the user's expectation ("same Group ID rows together").
     if sort_key == "group_id":
         order_by = (
             f"CASE WHEN group_id IS NULL THEN 1 ELSE 0 END, "
-            f"group_id {sort_dir}, row_index ASC"
+            f"group_id {sort_dir}, id ASC"
         )
-    elif sort_key == "row_index":
-        order_by = f"row_index {sort_dir}"
+    elif sort_key == "id":
+        order_by = f"id {sort_dir}"
     else:
         order_by = (
             f"{sort_sql_col} {sort_dir}, "
             f"CASE WHEN group_id IS NULL THEN 1 ELSE 0 END, "
-            f"group_id ASC, row_index ASC"
+            f"group_id ASC, id ASC"
         )
 
     offset = (req.page - 1) * req.page_size
 
     with db_read() as conn:
-        total = conn.execute(
-            "SELECT COUNT(*) FROM duplicate_records WHERE session_id = ?",
-            (sid,),
-        ).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM duplicate_records").fetchone()[0]
         total_filtered = conn.execute(
             f"SELECT COUNT(*) FROM duplicate_records WHERE {where_clause}",
             where_params,
         ).fetchone()[0]
         rows = conn.execute(
             f"""
-            SELECT id, session_id, row_index, group_id, action, role, comments,
+            SELECT id, file_id, group_id, action, role, comments,
                    threshold_status, broken_rules, broken_rules_with_source,
                    business_unit, unique_invoice_id, invoice_number,
                    invoice_date, invoice_amount, vendor_number, payment_id,
                    payment_date, payment_amount, source_file_name, gin_num,
-                   updated_at, version
+                   uploaded_by_name, uploaded_at, updated_at, version
               FROM duplicate_records
              WHERE {where_clause}
              ORDER BY {order_by}
@@ -387,24 +350,12 @@ def query_duplicates(req: QueryRequest, user: CurrentUser = Depends(get_current_
         ).fetchall()
 
     return QueryResponse(
-        session_id=sid,
         page=req.page,
         page_size=req.page_size,
         total=int(total),
         total_filtered=int(total_filtered),
         rows=[_row_to_dict(r) for r in rows],
     )
-
-
-@router.get("/sessions")
-def list_sessions(user: CurrentUser = Depends(get_current_user)):
-    with db_read() as conn:
-        rows = conn.execute(
-            "SELECT us.id, us.created_at, us.label, us.total_records, us.duplicate_count, us.is_active, "
-            "u.username AS created_by FROM upload_sessions us "
-            "LEFT JOIN users u ON u.id = us.created_by ORDER BY us.id DESC"
-        ).fetchall()
-    return [dict(r) for r in rows]
 
 
 @router.post("/edits", response_model=BulkEditResponse)
@@ -422,6 +373,8 @@ def apply_edits(req: BulkEditRequest, user: CurrentUser = Depends(get_current_us
                 (edit.id,),
             ).fetchone()
             if not row:
+                # Row is gone (its file was removed or it aged out) or is no
+                # longer a duplicate after re-detection.
                 conflicts.append(edit.id)
                 continue
             if int(row["version"]) != int(edit.version):
@@ -438,8 +391,9 @@ def apply_edits(req: BulkEditRequest, user: CurrentUser = Depends(get_current_us
             if new_role not in ROLE_OPTIONS:
                 new_role = row["role"]
 
+            # `edited = 1` makes re-detection carry these values forward.
             conn.execute(
-                "UPDATE duplicate_records SET action = ?, role = ?, comments = ?, "
+                "UPDATE duplicate_records SET action = ?, role = ?, comments = ?, edited = 1, "
                 "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = ?, "
                 "version = version + 1 WHERE id = ?",
                 (new_action, new_role or "", new_comments or "", user.id, edit.id),
@@ -460,24 +414,27 @@ def apply_edits(req: BulkEditRequest, user: CurrentUser = Depends(get_current_us
 
 
 @router.get("/export")
-def export_csv(scope: str = Query("all"), user: CurrentUser = Depends(get_current_user)):
-    sid = _get_active_session_id()
-    if sid is None:
-        raise HTTPException(404, "No active session")
-
-    where = "session_id = ?"
-    params: list = [sid]
+def export_csv(
+    scope: str = Query("all"),
+    file_id: Optional[int] = Query(None),
+    user: CurrentUser = Depends(get_current_user),
+):
+    where = "1 = 1"
+    params: list = []
     if scope == "active":
         where += " AND action = 'Positive'"
     elif scope == "false_positive":
         where += " AND action = 'False Positive'"
     elif scope == "below_threshold":
         where += " AND action = 'Below Threshold'"
+    if file_id is not None:
+        where += " AND file_id = ?"
+        params.append(file_id)
 
     with db_read() as conn:
         rows = conn.execute(
             f"""
-            SELECT row_index as "Row_Index", group_id as "Group_ID", action as "Action",
+            SELECT id as "Record_ID", group_id as "Group_ID", action as "Action",
                    role as "Role", comments as "Comments", threshold_status as "Threshold_Status",
                    broken_rules, broken_rules_with_source, business_unit as "Business Unit",
                    unique_invoice_id as "Unique Invoice ID/Reference",
@@ -485,10 +442,11 @@ def export_csv(scope: str = Query("all"), user: CurrentUser = Depends(get_curren
                    invoice_amount as "Invoice Amount", vendor_number as "Vendor Number",
                    payment_id as "Payment ID/Reference", payment_date as "Payment Date",
                    payment_amount as "Payment Amount", source_file_name as "Source_file_name",
-                   gin_num as "GIN_Num"
+                   gin_num as "GIN_Num", file_id as "File_ID", uploaded_by_name as "Uploaded_By",
+                   uploaded_at as "Uploaded_At"
               FROM duplicate_records
              WHERE {where}
-             ORDER BY CASE WHEN group_id IS NULL THEN 1 ELSE 0 END, group_id, row_index
+             ORDER BY CASE WHEN group_id IS NULL THEN 1 ELSE 0 END, group_id, id
             """,
             params,
         ).fetchall()
@@ -511,15 +469,16 @@ def export_csv(scope: str = Query("all"), user: CurrentUser = Depends(get_curren
 
     log_action(
         user_id=user.id, username=user.username, action="export_csv",
-        entity="session", entity_id=str(sid),
-        details=f"scope={scope}; rows={len(rows)}",
+        entity="duplicate_records", entity_id=str(file_id) if file_id is not None else None,
+        details=f"scope={scope}; rows={len(rows)}" + (f"; file_id={file_id}" if file_id is not None else ""),
     )
+    suffix = f"_file{file_id}" if file_id is not None else ""
     return StreamingResponse(
         iter_csv(),
         media_type="text/csv",
         headers={
             "Content-Disposition": (
-                f'attachment; filename="duplicates_{scope}_session{sid}.csv"'
+                f'attachment; filename="duplicates_{scope}{suffix}.csv"'
             ),
         },
     )

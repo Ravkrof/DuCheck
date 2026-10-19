@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from core.auth import seed_default_admin_if_empty
 from core.database import init_db, log_action
+from core.dataset import migrate_legacy_sessions, start_retention_worker
 from routes.auth_routes import router as auth_router
 from routes.dashboard_routes import router as dashboard_router
 from routes.duplicates_routes import router as duplicates_router
@@ -40,7 +41,7 @@ logger = logging.getLogger("ducheck")
 
 
 # ----------- app -----------
-app = FastAPI(title="DuCheck", version="2.0.0")
+app = FastAPI(title="DuCheck", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -65,6 +66,10 @@ app.include_router(dashboard_router)
 def on_startup():
     init_db()
     seed_default_admin_if_empty()
+    migrate_legacy_sessions()
+    # Purges rows older than the retention window and re-runs detection,
+    # now and then every DUCHECK_RETENTION_CHECK_HOURS.
+    start_retention_worker()
     logger.info("DuCheck backend ready. DB initialised.")
     log_action(user_id=None, username="system", action="startup", entity="server",
                details=f"assets={ASSETS_DIR}")

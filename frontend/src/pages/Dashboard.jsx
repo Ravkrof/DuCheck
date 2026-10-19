@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client.js';
+import { fmtDateTime, fmtDay } from '../utils/format.js';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
   PieChart, Pie, Cell,
@@ -28,23 +29,26 @@ export default function Dashboard() {
   if (err) return <div className="error-banner">{err}</div>;
   if (!stats) return <div className="loading"><span className="spinner" />Loading dashboard…</div>;
 
-  const noSession = !stats.session;
+  const empty = stats.totals.files === 0;
+  const topFiles = stats.by_source.slice(0, 10);
+  const ret = stats.retention;
 
   return (
     <>
       <h1 className="page-title">Dashboard</h1>
       <p className="page-subtitle">
-        Current duplicate-detection statistics across the active session.
+        Duplicate-detection statistics across the whole shared database — every team's files, keeping
+        the last {ret.months} months of data (invoice dates from {fmtDay(ret.cutoff)} onward).
       </p>
 
-      {noSession && (
+      {empty && (
         <div className="info-banner" style={{ marginBottom: 20 }}>
-          No active session yet. Upload files from the <strong>Upload</strong> tab to begin.
+          The shared database is empty. Add files from the <strong>Upload</strong> tab to begin.
         </div>
       )}
 
       <div className="metric-grid">
-        <div className="metric accent"><div className="label">Files Processed</div><div className="value">{stats.totals.files}</div></div>
+        <div className="metric accent"><div className="label">Files Stored</div><div className="value">{stats.totals.files}</div></div>
         <div className="metric"><div className="label">Total Records</div><div className="value">{stats.totals.total_records.toLocaleString()}</div></div>
         <div className="metric warn"><div className="label">Duplicates Found</div><div className="value">{stats.totals.duplicates.toLocaleString()}</div></div>
         <div className="metric success">
@@ -58,20 +62,74 @@ export default function Dashboard() {
         </div>
       </div>
 
+      <div className="card">
+        <div className="card-header"><h2 className="card-title">Data Coverage</h2></div>
+        <table className="simple-table">
+          <tbody>
+            <tr><td>Retention window</td><td><strong>{ret.months} months</strong> — rows dated before {fmtDay(ret.cutoff)} are removed automatically</td></tr>
+            <tr><td>Oldest invoice stored</td><td>{fmtDay(ret.oldest_invoice_date)}</td></tr>
+            <tr><td>Newest invoice stored</td><td>{fmtDay(ret.newest_invoice_date)}</td></tr>
+            <tr><td>Contributors</td><td>{stats.totals.contributors}</td></tr>
+            <tr>
+              <td>Last upload</td>
+              <td>{stats.last_upload ? <>{stats.last_upload.filename} by <strong>{stats.last_upload.uploaded_by_name || 'unknown'}</strong>, {fmtDateTime(stats.last_upload.uploaded_at)}</> : '—'}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      {stats.by_month?.length > 0 && (
+        <div className="card">
+          <div className="card-header"><h2 className="card-title">Records by Invoice Month</h2></div>
+          <ResponsiveContainer width="100%" height={300}>
+            <BarChart data={stats.by_month}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e4e8f0" />
+              <XAxis dataKey="month" tick={{ fontSize: 11 }} />
+              <YAxis tick={{ fontSize: 12 }} />
+              <Tooltip formatter={(v) => v.toLocaleString()} />
+              <Legend wrapperStyle={{ fontSize: 12 }} />
+              <Bar dataKey="clean" stackId="a" fill="#1a8754" name="Clean" />
+              <Bar dataKey="duplicates" stackId="a" fill="#c78500" name="Duplicates" />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+
+      {stats.by_uploader?.length > 0 && (
+        <div className="card">
+          <div className="card-header"><h2 className="card-title">Contributions by User</h2></div>
+          <table className="simple-table">
+            <thead><tr><th>Uploaded by</th><th>Files</th><th>Records</th><th>Duplicates</th><th>Last upload</th></tr></thead>
+            <tbody>
+              {stats.by_uploader.map((u) => (
+                <tr key={u.name}>
+                  <td><strong>{u.name}</strong></td>
+                  <td>{u.files}</td>
+                  <td>{u.records.toLocaleString()}</td>
+                  <td>{u.duplicates.toLocaleString()}</td>
+                  <td>{fmtDateTime(u.last_upload)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {stats.by_source?.length > 0 && (
         <div className="card">
-          <div className="card-header"><h2 className="card-title">Duplicates by Source File</h2></div>
+          <div className="card-header"><h2 className="card-title">Duplicates by File</h2></div>
           <table className="simple-table">
             <thead>
               <tr>
-                <th>Source file</th><th>Total records</th><th>Duplicates</th>
+                <th>File</th><th>Uploaded by</th><th>Total records</th><th>Duplicates</th>
                 <th>Clean</th><th>Duplicate %</th>
               </tr>
             </thead>
             <tbody>
-              {stats.by_source.map((s, i) => (
-                <tr key={i}>
-                  <td>{s.source}</td>
+              {stats.by_source.map((s) => (
+                <tr key={s.file_id}>
+                  <td>{s.source} <span className="muted">#{s.file_id}</span></td>
+                  <td>{s.uploaded_by || '—'}</td>
                   <td>{s.total.toLocaleString()}</td>
                   <td><strong>{s.duplicates.toLocaleString()}</strong></td>
                   <td>{s.clean.toLocaleString()}</td>
@@ -91,18 +149,18 @@ export default function Dashboard() {
       <div className="chart-grid">
         {stats.by_source?.length > 0 && (
           <div className="card">
-            <div className="card-header"><h2 className="card-title">Duplicate Distribution</h2></div>
+            <div className="card-header"><h2 className="card-title">Duplicate Distribution (top 10 files)</h2></div>
             <ResponsiveContainer width="100%" height={320}>
               <PieChart>
                 <Pie
-                  data={stats.by_source}
+                  data={topFiles}
                   dataKey="duplicates"
                   nameKey="source"
                   innerRadius={60}
                   outerRadius={100}
                   paddingAngle={2}
                 >
-                  {stats.by_source.map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]} />)}
+                  {topFiles.map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]} />)}
                 </Pie>
                 <Tooltip formatter={(v) => v.toLocaleString()} />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
@@ -134,9 +192,9 @@ export default function Dashboard() {
 
         {stats.by_source?.length > 0 && (
           <div className="card">
-            <div className="card-header"><h2 className="card-title">Records by Source</h2></div>
+            <div className="card-header"><h2 className="card-title">Records by File (top 10)</h2></div>
             <ResponsiveContainer width="100%" height={320}>
-              <BarChart data={stats.by_source} layout="vertical">
+              <BarChart data={topFiles} layout="vertical">
                 <CartesianGrid strokeDasharray="3 3" stroke="#e4e8f0" />
                 <XAxis type="number" tick={{ fontSize: 12 }} />
                 <YAxis dataKey="source" type="category" width={200} tick={{ fontSize: 11 }} />

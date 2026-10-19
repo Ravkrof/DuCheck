@@ -13,12 +13,15 @@
  *     text columns do substring match or `=exact` when prefixed.
  *   - Unsaved edits persist across page/filter changes in a `dirty` map
  *     keyed by record id (independent of the currently-visible page).
- *   - Row highlighting is stored in localStorage keyed by session id and
+ *   - Row highlighting is stored in localStorage keyed by record id (stable
+ *     across re-detections because it is the stored row's id) and
  *     shown as a left accent + soft row tint — yellow edited cells still
  *     show through clearly.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { api } from '../api/client.js';
+import { fmtDateTime } from '../utils/format.js';
 import {
   DndContext, closestCenter, PointerSensor, useSensor, useSensors,
 } from '@dnd-kit/core';
@@ -38,7 +41,7 @@ const ROLE_OPTIONS = ['', 'Maker', 'Checker'];
 const COLUMNS = [
   { key: 'sno',                      label: 'S No',                     width: 64,  editable: false, type: 'number', synthetic: true },
   { key: 'group_id',                 label: 'Group ID',                 width: 100, editable: false, type: 'number' },
-  { key: 'row_index',                label: 'Row Index',                width: 96,  editable: false, type: 'number' },
+  { key: 'id',                       label: 'Record ID',                width: 100, editable: false, type: 'number' },
   { key: 'action',                   label: 'Action',                   width: 150, editable: true,  type: 'text', options: ACTION_OPTIONS, pill: true },
   { key: 'role',                     label: 'Role',                     width: 110, editable: true,  type: 'text', options: ROLE_OPTIONS },
   { key: 'comments',                 label: 'Comments',                 width: 220, editable: true,  type: 'text' },
@@ -56,6 +59,9 @@ const COLUMNS = [
   { key: 'payment_amount',           label: 'Payment Amount',           width: 130, editable: false, type: 'number' },
   { key: 'source_file_name',         label: 'Source File',              width: 220, editable: false, type: 'text', wide: true },
   { key: 'gin_num',                  label: 'GIN_Num',                  width: 150, editable: false, type: 'text' },
+  { key: 'file_id',                  label: 'File ID',                  width: 90,  editable: false, type: 'number' },
+  { key: 'uploaded_by_name',         label: 'Uploaded By',              width: 140, editable: false, type: 'text' },
+  { key: 'uploaded_at',              label: 'Uploaded At',              width: 180, editable: false, type: 'text' },
 ];
 const COL_BY_KEY = Object.fromEntries(COLUMNS.map((c) => [c.key, c]));
 const DEFAULT_ORDER = COLUMNS.map((c) => c.key);
@@ -84,8 +90,8 @@ function useDebouncedValue(value, delay = 300) {
   return d;
 }
 
-function usePersistentHighlights(sessionId) {
-  const key = sessionId ? `ducheck_highlights_${sessionId}` : null;
+function usePersistentHighlights() {
+  const key = 'ducheck_highlights';
   const [ids, setIds] = useState(() => new Set());
 
   useEffect(() => {
@@ -301,7 +307,7 @@ function SavePreviewModal({ edits, onConfirm, onCancel, saving, error }) {
           edits.map((e, i) => (
             <div className="diff-row" key={i}>
               <div className="meta">
-                Row <strong>#{e.record.row_index}</strong> &nbsp;•&nbsp; Group {e.record.group_id ?? '—'} &nbsp;•&nbsp; Invoice <strong>{e.record.invoice_number || '—'}</strong>
+                Record <strong>#{e.record.id}</strong> &nbsp;•&nbsp; Group {e.record.group_id ?? '—'} &nbsp;•&nbsp; Invoice <strong>{e.record.invoice_number || '—'}</strong>
               </div>
               {e.changes.map((c, j) => (
                 <div key={j}>
@@ -350,20 +356,23 @@ function TextViewerModal({ title, value, onClose }) {
 // Main page
 // ---------------------------------------------------------------------------
 export default function DuplicateRecords() {
+  const location = useLocation();
+
   // -------- Server-side state --------
-  const [session, setSession] = useState(null);
-  const [sources, setSources] = useState([]);
   const [rows, setRows] = useState([]);           // current page of rows
   const [total, setTotal] = useState(0);
   const [totalFiltered, setTotalFiltered] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [err, setErr] = useState('');
 
   // -------- Grid state --------
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [sort, setSort] = useState({ key: 'group_id', dir: 'asc' });
-  const [columnFilters, setColumnFilters] = useState({}); // { col: [chip1, chip2] }
+  // { col: [chip1, chip2] } — the Upload / Files pages can open the grid
+  // pre-filtered (e.g. to one file's duplicates) via navigation state.
+  const [columnFilters, setColumnFilters] = useState(() => location.state?.filters || {});
   const [globalSearch, setGlobalSearch] = useState('');
   const debouncedGlobal = useDebouncedValue(globalSearch, 300);
   const debouncedFilters = useDebouncedValue(columnFilters, 250);
@@ -389,28 +398,13 @@ export default function DuplicateRecords() {
 
   const bodyRef = useRef(null);
 
-  // -------- Highlights (client-side, persisted per session) --------
+  // -------- Highlights (client-side, persisted in this browser) --------
   const { ids: highlightIds, toggle: toggleHighlight, clearAll: clearHighlights } =
-    usePersistentHighlights(session?.id);
-
-  // -------- Load session metadata --------
-  const loadSession = useCallback(async () => {
-    setLoading(true);
-    try {
-      const meta = await api.getActive();
-      setSession(meta.session || null);
-      setSources(meta.sources || []);
-    } catch (e) {
-      setErr(e.message);
-    }
-  }, []);
-
-  useEffect(() => { loadSession(); }, [loadSession]);
+    usePersistentHighlights();
 
   // -------- Reload grid rows whenever query state changes --------
   const reloadRows = useCallback(async () => {
     setErr('');
-    if (!session) { setLoading(false); return; }
     setLoading(true);
     try {
       const filterPayload = {};
@@ -418,7 +412,6 @@ export default function DuplicateRecords() {
         if (vals && vals.length > 0) filterPayload[k] = { values: vals };
       }
       const res = await api.queryDuplicates({
-        session_id: session.id,
         page,
         page_size: pageSize,
         sort_by: sort.key,
@@ -443,8 +436,9 @@ export default function DuplicateRecords() {
       setErr(e.message);
     } finally {
       setLoading(false);
+      setLoadedOnce(true);
     }
-  }, [session, page, pageSize, sort, debouncedGlobal, debouncedFilters]);
+  }, [page, pageSize, sort, debouncedGlobal, debouncedFilters]);
 
   useEffect(() => { reloadRows(); }, [reloadRows]);
 
@@ -547,12 +541,15 @@ export default function DuplicateRecords() {
           }
           return next;
         });
-        setSaveError(`${res.conflicts.length} row(s) were updated by another user and have been refreshed. Please review and retry.`);
+        setSaveError(`${res.conflicts.length} row(s) were updated by another user (or are no longer duplicates) and have been refreshed. Please review and retry.`);
+        // Re-cache snapshots so a retry uses the latest version tokens.
+        setOriginals({});
         await reloadRows();
         return;
       }
       setDirty({});
       setLiveEdits({});
+      setOriginals({});
       await reloadRows();
       setShowSavePreview(false);
     } catch (e) {
@@ -599,7 +596,7 @@ export default function DuplicateRecords() {
     if (edited) classes.push('edited');
     if (c.wide) classes.push('wide-cell');
     const val = row[c.key];
-    const display = fmtVal(val, c.type);
+    const display = c.key === 'uploaded_at' ? fmtDateTime(val) : fmtVal(val, c.type);
 
     // Non-editable cells
     if (!c.editable) {
@@ -649,14 +646,17 @@ export default function DuplicateRecords() {
   };
 
   // -------- Early exits --------
-  if (!session && loading) {
+  if (!loadedOnce && loading) {
     return <div className="loading"><span className="spinner" />Loading duplicate records…</div>;
   }
-  if (!session) {
+  if (loadedOnce && total === 0 && !err) {
     return (
       <>
         <h1 className="page-title">Duplicate Records</h1>
-        <div className="info-banner">No active session. Upload files on the <strong>Upload</strong> page to begin.</div>
+        <div className="info-banner">
+          No duplicates in the shared database yet. Add files on the <strong>Upload</strong> page — they are checked
+          against all stored data automatically.
+        </div>
       </>
     );
   }
@@ -670,8 +670,9 @@ export default function DuplicateRecords() {
         <>
           <h1 className="page-title">Duplicate Records</h1>
           <p className="page-subtitle">
-            Persistent record of all duplicates detected for session <span className="session-chip">#{session.id}</span>.
-            Edit <strong>Action</strong>, <strong>Role</strong>, and <strong>Comments</strong> directly. Filters support multiple values per column (comma or Enter to add); numeric columns accept operators like <code>&gt;100</code> and <code>10-50</code>.
+            Every duplicate found across the shared database — all teams' files, checked against each other.
+            Edit <strong>Action</strong>, <strong>Role</strong>, and <strong>Comments</strong> directly; edits are kept when new files are added.
+            Filter by <strong>File ID</strong> or <strong>Uploaded By</strong> to focus on one upload. Filters support multiple values per column (comma or Enter to add); numeric columns accept operators like <code>&gt;100</code> and <code>10-50</code>.
           </p>
         </>
       )}

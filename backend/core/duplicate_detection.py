@@ -88,10 +88,13 @@ def _ers_exclusion_mask(df: pd.DataFrame) -> pd.Series:
     return inv.str.strip().str.upper().str.startswith("ERS")
 
 
-def read_csv_file(path_or_buffer) -> pd.DataFrame:
+def read_csv_file(path_or_buffer, as_text: bool = False) -> pd.DataFrame:
+    """Read an invoice CSV. `as_text=True` keeps every column as the raw
+    text from the file (no float conversion of IDs, no lost leading zeros),
+    which is what the shared dataset stores."""
     df = pd.read_csv(
         path_or_buffer,
-        dtype={
+        dtype=str if as_text else {
             "Invoice Number": "string",
             "Vendor Number": "string",
         },
@@ -318,12 +321,13 @@ def add_group_ids(
         if root_a != root_b:
             parent[root_b] = root_a
 
-    for _, row in out.iterrows():
-        current_row_id = _to_int_id(row.get(row_id_col))
+    # zip() over the two columns instead of iterrows(): same result, far
+    # faster on the full historical dataset.
+    for row_id_value, broken_rules_value in zip(out[row_id_col], out[broken_rules_col]):
+        current_row_id = _to_int_id(row_id_value)
         if current_row_id is None:
             continue
         make(current_row_id)
-        broken_rules_value = row.get(broken_rules_col, "")
         for rule_entry in str(broken_rules_value).split(";"):
             if ":" not in rule_entry:
                 continue
@@ -383,11 +387,11 @@ def add_counterpart_source_details(
         return out
 
     row_to_source: dict = {}
-    for _, lookup_row in source_lookup_df[[lookup_row_id_col, source_col]].iterrows():
-        lookup_row_id = _to_int_id(lookup_row.get(lookup_row_id_col))
+    for lookup_value, source_value in zip(source_lookup_df[lookup_row_id_col], source_lookup_df[source_col]):
+        lookup_row_id = _to_int_id(lookup_value)
         if lookup_row_id is None:
             continue
-        row_to_source[lookup_row_id] = str(lookup_row.get(source_col, "Unknown"))
+        row_to_source[lookup_row_id] = str(source_value)
 
     def _format_rule_details(value):
         if pd.isna(value):
@@ -419,7 +423,7 @@ def add_counterpart_source_details(
 # Threshold helpers (Rule_6 < $10,000 is auto "Below Threshold")
 # ---------------------------------------------------------------------
 def rule_trigger_mask(broken_rules_series: pd.Series, rule_name: str) -> pd.Series:
-    pattern = rf"(^|;){re.escape(rule_name)}:"
+    pattern = rf"(?:^|;){re.escape(rule_name)}:"
     return broken_rules_series.fillna("").astype(str).str.contains(pattern, regex=True)
 
 

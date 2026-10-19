@@ -47,12 +47,16 @@ export const api = {
   listUsers: () => request('/api/auth/users'),
   deleteUser: (id) => request(`/api/auth/users/${id}`, { method: 'DELETE' }),
 
+  // --- Shared dataset files ---------------------------------------
   previewFiles: (formData) => request('/api/files/preview', { method: 'POST', body: formData, isForm: true }),
-  processFiles: (formData) => request('/api/files/process', { method: 'POST', body: formData, isForm: true }),
-  appendFile:   (formData) => request('/api/files/append',  { method: 'POST', body: formData, isForm: true }),
+  uploadFiles:  (formData) => request('/api/files/upload',  { method: 'POST', body: formData, isForm: true }),
+  listFiles: () => request('/api/files'),
+  deleteFiles: (ids) => request('/api/files/delete', { method: 'POST', body: { ids } }),
+  retention: () => request('/api/files/retention'),
+  runRetention: () => request('/api/files/retention/run', { method: 'POST' }),
 
   // --- Duplicate records ------------------------------------------
-  getActive: () => request('/api/duplicates/active'),
+  getSummary: () => request('/api/duplicates/summary'),
   /**
    * Paginated, filtered, sorted query against duplicate_records.
    *
@@ -64,16 +68,13 @@ export const api = {
    *   })
    */
   queryDuplicates: (body) => request('/api/duplicates/query', { method: 'POST', body }),
-  listSessions: () => request('/api/duplicates/sessions'),
   applyEdits: (edits) => request('/api/duplicates/edits', { method: 'POST', body: { edits } }),
 
-  exportUrl: (scope = 'all') => {
+  /** Download duplicates as CSV; pass `fileId` to limit to one uploaded file. */
+  downloadCSV: async (scope = 'all', fileId = null) => {
     const token = getToken();
-    return `/api/duplicates/export?scope=${encodeURIComponent(scope)}${token ? `&_t=${Date.now()}` : ''}`;
-  },
-  downloadCSV: async (scope = 'all') => {
-    const token = getToken();
-    const res = await fetch(`/api/duplicates/export?scope=${encodeURIComponent(scope)}`, {
+    const qs = `scope=${encodeURIComponent(scope)}${fileId != null ? `&file_id=${encodeURIComponent(fileId)}` : ''}`;
+    const res = await fetch(`/api/duplicates/export?${qs}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!res.ok) throw new Error(`Export failed: ${res.status}`);
@@ -81,7 +82,7 @@ export const api = {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `duplicates_${scope}_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `duplicates_${scope}${fileId != null ? `_file${fileId}` : ''}_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },

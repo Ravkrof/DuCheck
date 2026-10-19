@@ -1,53 +1,65 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api/client.js';
-import { useNavigate } from 'react-router-dom';
+import { fmtBytes, fmtDateTime, fmtDay, fmtNum } from '../utils/format.js';
 
-function fmtBytes(n) {
-  if (n == null || n < 0) return '—';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+const fileKey = (f) => `${f.name}|${f.size}|${f.lastModified}`;
+
+function StatusCell({ p }) {
+  if (p.error) return <span style={{ color: 'var(--danger)' }}>{p.error}</span>;
+  if (p.warning) return <span style={{ color: 'var(--warn)' }}>{p.warning}</span>;
+  return <span style={{ color: 'var(--success)' }}>Ready</span>;
 }
 
+const RESULT_STYLE = {
+  added: { color: 'var(--success)', label: 'Added' },
+  skipped: { color: 'var(--warn)', label: 'Skipped' },
+  error: { color: 'var(--danger)', label: 'Failed' },
+};
+
 export default function Upload() {
-  const [files, setFiles] = useState([]);
-  const [preview, setPreview] = useState(null);
+  const [files, setFiles] = useState([]);           // File objects selected so far
+  const [previews, setPreviews] = useState({});     // fileKey -> preview info
+  const [retention, setRetention] = useState(null);
   const [previewing, setPreviewing] = useState(false);
-  const [processing, setProcessing] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [note, setNote] = useState('');
   const [err, setErr] = useState('');
-  const [activeInfo, setActiveInfo] = useState(null);
-  const [appendBusy, setAppendBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const [db, setDb] = useState(null);
   const [dragOver, setDragOver] = useState(false);
   const inputRef = useRef(null);
-  const appendInputRef = useRef(null);
   const nav = useNavigate();
 
-  const loadActive = useCallback(async () => {
-    try {
-      const s = await api.dashboardStats();
-      setActiveInfo(s.session ? s : null);
-    } catch {
-      setActiveInfo(null);
-    }
+  const loadDb = useCallback(async () => {
+    try { setDb(await api.listFiles()); } catch { setDb(null); }
   }, []);
+  useEffect(() => { loadDb(); }, [loadDb]);
 
-  useEffect(() => { loadActive(); }, [loadActive]);
-
-  const onPick = (f) => {
-    const arr = Array.from(f || []).filter(Boolean);
-    setFiles(arr);
-    setPreview(null);
+  // Picking files adds to the current selection, so files can be gathered
+  // from several folders before uploading them together.
+  const onPick = async (list) => {
+    const incoming = Array.from(list || []).filter(Boolean);
+    if (inputRef.current) inputRef.current.value = '';
+    if (incoming.length === 0) return;
     setErr('');
-    if (arr.length > 0) runPreview(arr);
-  };
+    setResult(null);
+    const known = new Set(files.map(fileKey));
+    const fresh = incoming.filter((f) => !known.has(fileKey(f)));
+    if (fresh.length === 0) return;
+    setFiles((prev) => [...prev, ...fresh]);
 
-  const runPreview = async (arr) => {
     setPreviewing(true);
     try {
       const fd = new FormData();
-      arr.forEach((f) => fd.append('files', f));
+      fresh.forEach((f) => fd.append('files', f));
       const p = await api.previewFiles(fd);
-      setPreview(p);
+      setRetention(p.retention);
+      setPreviews((prev) => {
+        const next = { ...prev };
+        fresh.forEach((f, i) => { next[fileKey(f)] = p.files[i]; });
+        return next;
+      });
     } catch (e) {
       setErr(e.message);
     } finally {
@@ -55,61 +67,110 @@ export default function Upload() {
     }
   };
 
+  const removeFile = (f) => {
+    const k = fileKey(f);
+    setFiles((prev) => prev.filter((x) => fileKey(x) !== k));
+    setPreviews((prev) => { const { [k]: _, ...rest } = prev; return rest; });
+  };
+
+  const clearSelection = () => { setFiles([]); setPreviews({}); };
+
   const onDrop = (e) => {
     e.preventDefault();
     setDragOver(false);
     onPick(e.dataTransfer.files);
   };
 
-  const onProcess = async () => {
-    if (!files.length) return;
-    setProcessing(true);
+  const usable = files.filter((f) => previews[fileKey(f)] && !previews[fileKey(f)].error);
+  const totalRecords = usable.reduce((s, f) => s + (previews[fileKey(f)]?.records || 0), 0);
+
+  const onUpload = async () => {
+    if (usable.length === 0) return;
+    setUploading(true);
     setErr('');
     try {
       const fd = new FormData();
-      files.forEach((f) => fd.append('files', f));
-      fd.append('label', `Upload ${new Date().toLocaleString()}`);
-      const res = await api.processFiles(fd);
-      nav('/records', { state: { newSession: res.session_id } });
+      usable.forEach((f) => fd.append('files', f));
+      fd.append('note', note);
+      const res = await api.uploadFiles(fd);
+      setResult(res);
+      clearSelection();
+      setNote('');
+      await loadDb();
     } catch (e) {
       setErr(e.message);
     } finally {
-      setProcessing(false);
+      setUploading(false);
     }
   };
 
-  const onAppend = async (file) => {
-    if (!file) return;
-    setAppendBusy(true);
-    setErr('');
-    try {
-      const fd = new FormData();
-      fd.append('file', file);
-      const res = await api.appendFile(fd);
-      await loadActive();
-      nav('/records', { state: { newSession: res.session_id } });
-    } catch (e) {
-      setErr(e.message);
-    } finally {
-      setAppendBusy(false);
-      if (appendInputRef.current) appendInputRef.current.value = '';
-    }
-  };
+  const addedIds = (result?.files || []).filter((f) => f.status === 'added').map((f) => f.file_id);
+  const recent = (db?.files || []).slice(0, 5);
+  const cutoff = retention?.cutoff || db?.retention?.cutoff;
+  const months = retention?.months || db?.retention?.months || 16;
 
   return (
     <>
-      <h1 className="page-title">Upload Input Invoice Files</h1>
+      <h1 className="page-title">Add Files to the Shared Database</h1>
       <p className="page-subtitle">
-        Start a new duplicate-detection run by uploading one or more CSV files. Each file is analysed with all 6 detection rules and the results are persisted in a new working session.
+        Every team adds its invoice CSVs to one shared, historical database. Each new file is checked for duplicates
+        against <strong>all</strong> data already stored (and against the other files uploaded with it). You can add
+        several files at once. Rows dated more than {months} months ago{cutoff ? <> (before {fmtDay(cutoff)})</> : ''} are
+        not kept.
       </p>
 
       {err && <div className="error-banner" style={{ marginBottom: 16 }}>{err}</div>}
 
+      {result && (
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">Upload Result</h2>
+            <div className="btn-group">
+              {addedIds.length > 0 && (
+                <button
+                  className="btn btn-primary"
+                  onClick={() => nav('/records', { state: { filters: { file_id: addedIds.map(String) } } })}
+                >
+                  View duplicates in these files
+                </button>
+              )}
+              <button className="btn" onClick={() => nav('/files')}>Manage files</button>
+            </div>
+          </div>
+          <table className="simple-table">
+            <thead>
+              <tr><th>File</th><th>Result</th><th>Rows added</th><th>Flagged as duplicate</th><th>Details</th></tr>
+            </thead>
+            <tbody>
+              {result.files.map((f, i) => {
+                const st = RESULT_STYLE[f.status] || RESULT_STYLE.error;
+                return (
+                  <tr key={i}>
+                    <td>{f.filename}</td>
+                    <td><strong style={{ color: st.color }}>{st.label}</strong></td>
+                    <td>{fmtNum(f.records_added)}</td>
+                    <td>{f.status === 'added' ? <strong>{fmtNum(f.duplicates)}</strong> : '—'}</td>
+                    <td style={{ color: 'var(--text-muted)' }}>{f.message || '—'}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <p className="muted" style={{ marginBottom: 0 }}>
+            Database now holds {fmtNum(result.total_records)} rows from {fmtNum(result.total_files)} files,
+            with {fmtNum(result.total_duplicates)} rows flagged as duplicates.
+          </p>
+        </div>
+      )}
+
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">New Detection Run</h2>
+          <h2 className="card-title">Select Files</h2>
           <div className="btn-group">
-            <button className="btn" onClick={() => inputRef.current?.click()}>Choose files</button>
+            {files.length > 0 && <button className="btn" onClick={clearSelection} disabled={uploading}>Clear selection</button>}
+            <button className="btn" onClick={() => inputRef.current?.click()} disabled={uploading}>
+              {files.length > 0 ? 'Add more files' : 'Choose files'}
+            </button>
           </div>
         </div>
 
@@ -121,7 +182,7 @@ export default function Upload() {
           onDrop={onDrop}
         >
           <strong>Drag &amp; drop CSV files here</strong>
-          <div className="hint">or click to browse — supports multiple files (SAP / R12 / 11i invoice exports)</div>
+          <div className="hint">or click to browse — select as many files as you like (SAP / R12 / 11i invoice exports)</div>
           <input
             ref={inputRef}
             type="file"
@@ -134,107 +195,99 @@ export default function Upload() {
 
         {previewing && <div className="loading"><span className="spinner" />Reading file information…</div>}
 
-        {preview && (
+        {files.length > 0 && (
           <>
             <div className="metric-grid" style={{ marginTop: 20, marginBottom: 16 }}>
-              <div className="metric accent">
-                <div className="label">Total Files</div>
-                <div className="value">{preview.total_files}</div>
-              </div>
-              <div className="metric">
-                <div className="label">Total Records</div>
-                <div className="value">{preview.total_records.toLocaleString()}</div>
-              </div>
-              <div className="metric success">
-                <div className="label">Average Records / File</div>
-                <div className="value">{Math.round(preview.avg_records).toLocaleString()}</div>
-              </div>
+              <div className="metric accent"><div className="label">Files Selected</div><div className="value">{files.length}</div></div>
+              <div className="metric"><div className="label">Ready to Add</div><div className="value">{usable.length}</div></div>
+              <div className="metric success"><div className="label">Rows in Ready Files</div><div className="value">{fmtNum(totalRecords)}</div></div>
             </div>
 
-            <h3 style={{ margin: '8px 0' }}>Input File Details</h3>
             <table className="simple-table">
               <thead>
                 <tr>
-                  <th>File name</th>
-                  <th>Records</th>
-                  <th>Columns</th>
-                  <th>Size</th>
-                  <th>Status</th>
+                  <th>File name</th><th>Rows</th><th>Columns</th><th>Invoice dates</th><th>Size</th><th>Status</th><th></th>
                 </tr>
               </thead>
               <tbody>
-                {preview.files.map((f, i) => (
-                  <tr key={i}>
-                    <td>{f.filename}</td>
-                    <td>{f.records.toLocaleString()}</td>
-                    <td>{f.columns}</td>
-                    <td>{fmtBytes(f.size_bytes)}</td>
-                    <td>{f.error ? <span style={{ color: 'var(--danger)' }}>{f.error}</span> : <span style={{ color: 'var(--success)' }}>Ready</span>}</td>
-                  </tr>
-                ))}
+                {files.map((f) => {
+                  const p = previews[fileKey(f)];
+                  return (
+                    <tr key={fileKey(f)}>
+                      <td>{f.name}</td>
+                      <td>{p ? fmtNum(p.records) : '…'}</td>
+                      <td>{p ? p.columns : '…'}</td>
+                      <td>{p?.min_date ? `${fmtDay(p.min_date)} – ${fmtDay(p.max_date)}` : '—'}</td>
+                      <td>{fmtBytes(f.size)}</td>
+                      <td>{p ? <StatusCell p={p} /> : <span className="muted">Checking…</span>}</td>
+                      <td>
+                        <button className="btn btn-sm btn-ghost" onClick={() => removeFile(f)} disabled={uploading} title="Remove from selection">✕</button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 20 }}>
-              <button className="btn btn-primary" onClick={onProcess} disabled={processing}>
-                {processing ? <><span className="spinner" /> Running detection…</> : 'Run Duplicate Detection'}
+            <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', justifyContent: 'flex-end', marginTop: 20, flexWrap: 'wrap' }}>
+              <div className="form-row" style={{ margin: 0, minWidth: 280 }}>
+                <label>Team / note (optional)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. AP Team EMEA — March export"
+                  value={note}
+                  maxLength={200}
+                  onChange={(e) => setNote(e.target.value)}
+                />
+              </div>
+              <button className="btn btn-primary" onClick={onUpload} disabled={uploading || previewing || usable.length === 0}>
+                {uploading
+                  ? <><span className="spinner" /> Adding &amp; checking for duplicates…</>
+                  : `Add ${usable.length} file${usable.length === 1 ? '' : 's'} to database`}
               </button>
             </div>
           </>
         )}
       </div>
 
-      {activeInfo?.session && (
+      {db && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Active Persistent Dataset</h2>
-            <span className="session-chip">Session #{activeInfo.session.id}</span>
-          </div>
-          <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>
-            An active session exists. Any edits you have made to roles, comments, and actions are preserved in the
-            database. You can append another file to the existing dataset and re-run detection across all rows.
-          </p>
-          <div className="metric-grid">
-            <div className="metric"><div className="label">Total Records</div><div className="value">{activeInfo.totals.total_records.toLocaleString()}</div></div>
-            <div className="metric warn"><div className="label">Duplicates</div><div className="value">{activeInfo.totals.duplicates.toLocaleString()}</div></div>
-            <div className="metric success"><div className="label">Clean</div><div className="value">{activeInfo.totals.clean.toLocaleString()}</div></div>
-            <div className="metric accent"><div className="label">Duplicate %</div><div className="value">{activeInfo.totals.duplicate_pct}%</div></div>
-          </div>
-
-          <h3 style={{ margin: '16px 0 8px' }}>Source Files in Active Session</h3>
-          <table className="simple-table">
-            <thead>
-              <tr><th>File</th><th>Records</th><th>Columns</th><th>Size</th></tr>
-            </thead>
-            <tbody>
-              {activeInfo.sources.map((s, i) => (
-                <tr key={i}>
-                  <td>{s.filename}</td>
-                  <td>{(s.record_count || 0).toLocaleString()}</td>
-                  <td>{s.column_count}</td>
-                  <td>{fmtBytes(s.size_bytes)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-
-          <div style={{ marginTop: 20, padding: 16, background: 'var(--panel-2)', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
-            <strong>Add a new file to check against the active dataset</strong>
-            <div style={{ color: 'var(--text-muted)', fontSize: 13, marginBottom: 12 }}>
-              A new session is created with the combined data; user edits to roles, comments, and actions are carried over
-              where Invoice Number + Source File match.
+            <h2 className="card-title">Shared Database</h2>
+            <div className="btn-group">
+              <button className="btn" onClick={() => nav('/files')}>See all files</button>
+              <button className="btn" onClick={() => nav('/records')}>Duplicate records</button>
             </div>
-            <input
-              ref={appendInputRef}
-              type="file"
-              accept=".csv,text/csv"
-              style={{ display: 'none' }}
-              onChange={(e) => onAppend(e.target.files?.[0])}
-            />
-            <button className="btn btn-primary" disabled={appendBusy} onClick={() => appendInputRef.current?.click()}>
-              {appendBusy ? <><span className="spinner" /> Re-running detection…</> : 'Append File & Re-detect'}
-            </button>
           </div>
+          <div className="metric-grid">
+            <div className="metric accent"><div className="label">Files Stored</div><div className="value">{fmtNum(db.total_files)}</div></div>
+            <div className="metric"><div className="label">Rows Stored</div><div className="value">{fmtNum(db.total_records)}</div></div>
+            <div className="metric warn"><div className="label">Flagged Duplicates</div><div className="value">{fmtNum(db.total_duplicates)}</div></div>
+            <div className="metric"><div className="label">Keeping Data From</div><div className="value" style={{ fontSize: 20 }}>{fmtDay(db.retention?.cutoff)}</div></div>
+          </div>
+
+          <h3 style={{ margin: '16px 0 8px' }}>Recent uploads</h3>
+          {recent.length === 0 ? (
+            <div className="empty-state">No files yet — add the first ones above.</div>
+          ) : (
+            <table className="simple-table">
+              <thead><tr><th>File</th><th>Uploaded by</th><th>Uploaded</th><th>Rows</th><th>Duplicates</th></tr></thead>
+              <tbody>
+                {recent.map((f) => (
+                  <tr key={f.id}>
+                    <td>{f.filename}{f.note && <div className="muted" style={{ fontSize: 12 }}>{f.note}</div>}</td>
+                    <td>{f.uploaded_by_name || '—'}</td>
+                    <td>{fmtDateTime(f.uploaded_at)}</td>
+                    <td>{fmtNum(f.stored_count)}</td>
+                    <td>{fmtNum(f.duplicate_count)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {db.files.length > recent.length && (
+            <p style={{ marginBottom: 0 }}><Link to="/files">View all {db.files.length} files →</Link></p>
+          )}
         </div>
       )}
     </>

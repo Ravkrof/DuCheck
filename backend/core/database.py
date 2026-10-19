@@ -4,18 +4,21 @@ SQLite database layer for DuCheck.
 Design goals:
     - Safe concurrent reads while writes are serialised (WAL journal + a
       process-wide write lock).
-    - Snappy queries on the `duplicate_records` grid even for large sessions,
+    - Snappy queries on the `duplicate_records` grid even for a large shared dataset,
       via covering indexes on the common filter / sort columns.
     - A single connection is opened per context-manager entry; reads run in
       parallel, writes are guarded by the module-level lock.
 
+There are no "sessions": every team uploads into the same shared dataset,
+and duplicate detection always runs across everything currently stored.
+
 Tables:
     users             : application users (auth)
     audit_log         : append-only action log
-    upload_sessions   : each batch upload / processing run
-    source_files      : files tracked per upload session
-    combined_records  : full aggregated input dataset (one row per input record)
-    duplicate_records : the persistent, editable duplicate records table
+    uploaded_files    : one row per uploaded CSV (who, when, details)
+    records           : every input invoice row, linked to the file it came from
+    duplicate_records : the editable duplicate results; `id` == records.id so
+                        review edits survive every re-detection
 """
 from __future__ import annotations
 
@@ -131,59 +134,57 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS audit_log_ts_idx   ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS audit_log_user_idx ON audit_log(user_id);
 
-CREATE TABLE IF NOT EXISTS upload_sessions (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    created_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    label           TEXT,
-    total_records   INTEGER DEFAULT 0,
-    duplicate_count INTEGER DEFAULT 0,
-    status          TEXT NOT NULL DEFAULT 'complete',
-    is_active       INTEGER NOT NULL DEFAULT 0
+-- One row per uploaded CSV. Files are never grouped into sessions; each one
+-- simply adds its rows to the shared dataset and can be removed on its own.
+CREATE TABLE IF NOT EXISTS uploaded_files (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename         TEXT NOT NULL,
+    source_name      TEXT NOT NULL,
+    note             TEXT NOT NULL DEFAULT '',
+    content_hash     TEXT,
+    record_count     INTEGER NOT NULL DEFAULT 0,  -- rows read from the CSV
+    skipped_old      INTEGER NOT NULL DEFAULT 0,  -- rows dropped at upload (already past retention)
+    purged_count     INTEGER NOT NULL DEFAULT 0,  -- rows later removed by retention
+    column_count     INTEGER NOT NULL DEFAULT 0,
+    size_bytes       INTEGER NOT NULL DEFAULT 0,
+    uploaded_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    uploaded_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    uploaded_by_name TEXT
 );
-CREATE INDEX IF NOT EXISTS upload_sessions_active_idx ON upload_sessions(is_active);
+CREATE INDEX IF NOT EXISTS uploaded_files_hash_idx ON uploaded_files(content_hash);
+CREATE INDEX IF NOT EXISTS uploaded_files_uploaded_at_idx ON uploaded_files(uploaded_at DESC);
 
-CREATE TABLE IF NOT EXISTS source_files (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id   INTEGER NOT NULL REFERENCES upload_sessions(id) ON DELETE CASCADE,
-    filename     TEXT NOT NULL,
-    source_name  TEXT NOT NULL,
-    record_count INTEGER NOT NULL DEFAULT 0,
-    column_count INTEGER NOT NULL DEFAULT 0,
-    size_bytes   INTEGER NOT NULL DEFAULT 0,
-    uploaded_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-);
-CREATE INDEX IF NOT EXISTS source_files_session_idx ON source_files(session_id);
-
--- Full combined dataset (one row per record across all source files for the
--- active session). Used when a user appends another file and we re-run full
--- detection across the combined input.
-CREATE TABLE IF NOT EXISTS combined_records (
+-- The shared historical dataset: every stored input row from every file.
+-- `invoice_date_iso` is the parsed Invoice Date (YYYY-MM-DD) used by the
+-- retention purge; NULL when the raw value could not be parsed.
+CREATE TABLE IF NOT EXISTS records (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id        INTEGER NOT NULL REFERENCES upload_sessions(id) ON DELETE CASCADE,
-    row_index         INTEGER NOT NULL,
+    file_id           INTEGER NOT NULL REFERENCES uploaded_files(id) ON DELETE CASCADE,
     business_unit     TEXT,
     currency          TEXT,
     unique_invoice_id TEXT,
     invoice_number    TEXT,
     invoice_date      TEXT,
+    invoice_date_iso  TEXT,
     invoice_amount    REAL,
     vendor_number     TEXT,
     payment_id        TEXT,
     payment_date      TEXT,
     payment_amount    REAL,
     source_file_name  TEXT,
-    gin_num           TEXT,
-    UNIQUE(session_id, row_index)
+    gin_num           TEXT
 );
-CREATE INDEX IF NOT EXISTS combined_records_session_idx ON combined_records(session_id);
-CREATE INDEX IF NOT EXISTS combined_records_source_idx  ON combined_records(session_id, source_file_name);
+CREATE INDEX IF NOT EXISTS records_file_idx     ON records(file_id);
+CREATE INDEX IF NOT EXISTS records_inv_date_idx ON records(invoice_date_iso);
 
--- Durable, editable duplicate records table (main dataset shown in UI).
+-- Durable, editable duplicate records (main dataset shown in the UI).
+-- `id` is the records.id of the flagged row, so it is stable across
+-- re-detections and review edits (action / role / comments) carry over.
+-- Data columns are denormalised from records/uploaded_files for fast grid
+-- queries. `edited` = 1 once a user has changed action/role/comments.
 CREATE TABLE IF NOT EXISTS duplicate_records (
-    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id               INTEGER NOT NULL REFERENCES upload_sessions(id) ON DELETE CASCADE,
-    row_index                INTEGER NOT NULL,
+    id                       INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+    file_id                  INTEGER NOT NULL,
     group_id                 INTEGER,
     action                   TEXT NOT NULL DEFAULT 'Positive',
     role                     TEXT DEFAULT '',
@@ -202,28 +203,59 @@ CREATE TABLE IF NOT EXISTS duplicate_records (
     payment_amount           REAL,
     source_file_name         TEXT,
     gin_num                  TEXT,
+    uploaded_by_name         TEXT,
+    uploaded_at              TEXT,
+    edited                   INTEGER NOT NULL DEFAULT 0,
     updated_at               TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_by               INTEGER,
-    version                  INTEGER NOT NULL DEFAULT 1,
-    UNIQUE(session_id, row_index)
+    version                  INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX IF NOT EXISTS duplicate_records_session_idx         ON duplicate_records(session_id);
-CREATE INDEX IF NOT EXISTS duplicate_records_group_idx           ON duplicate_records(session_id, group_id);
-CREATE INDEX IF NOT EXISTS duplicate_records_action_idx          ON duplicate_records(session_id, action);
-CREATE INDEX IF NOT EXISTS duplicate_records_source_idx          ON duplicate_records(session_id, source_file_name);
-CREATE INDEX IF NOT EXISTS duplicate_records_invoice_number_idx  ON duplicate_records(session_id, invoice_number);
-CREATE INDEX IF NOT EXISTS duplicate_records_vendor_idx          ON duplicate_records(session_id, vendor_number);
-CREATE INDEX IF NOT EXISTS duplicate_records_business_unit_idx   ON duplicate_records(session_id, business_unit);
-CREATE INDEX IF NOT EXISTS duplicate_records_invoice_date_idx    ON duplicate_records(session_id, invoice_date);
-CREATE INDEX IF NOT EXISTS duplicate_records_payment_id_idx      ON duplicate_records(session_id, payment_id);
-CREATE INDEX IF NOT EXISTS duplicate_records_invoice_amount_idx  ON duplicate_records(session_id, invoice_amount);
-CREATE INDEX IF NOT EXISTS duplicate_records_payment_amount_idx  ON duplicate_records(session_id, payment_amount);
-CREATE INDEX IF NOT EXISTS duplicate_records_ordering_idx        ON duplicate_records(session_id, group_id, row_index);
+CREATE INDEX IF NOT EXISTS dup_group_idx           ON duplicate_records(group_id, id);
+CREATE INDEX IF NOT EXISTS dup_file_idx            ON duplicate_records(file_id);
+CREATE INDEX IF NOT EXISTS dup_action_idx          ON duplicate_records(action);
+CREATE INDEX IF NOT EXISTS dup_source_idx          ON duplicate_records(source_file_name);
+CREATE INDEX IF NOT EXISTS dup_invoice_number_idx  ON duplicate_records(invoice_number);
+CREATE INDEX IF NOT EXISTS dup_vendor_idx          ON duplicate_records(vendor_number);
+CREATE INDEX IF NOT EXISTS dup_business_unit_idx   ON duplicate_records(business_unit);
+CREATE INDEX IF NOT EXISTS dup_invoice_date_idx    ON duplicate_records(invoice_date);
+CREATE INDEX IF NOT EXISTS dup_payment_id_idx      ON duplicate_records(payment_id);
+CREATE INDEX IF NOT EXISTS dup_invoice_amount_idx  ON duplicate_records(invoice_amount);
+CREATE INDEX IF NOT EXISTS dup_payment_amount_idx  ON duplicate_records(payment_amount);
+CREATE INDEX IF NOT EXISTS dup_uploaded_by_idx     ON duplicate_records(uploaded_by_name);
 """
+
+# Tables from the old session-based design. If they exist, init_db() moves
+# the old duplicate_records table aside so the new schema can be created,
+# and core.dataset.migrate_legacy_sessions() copies the data across.
+LEGACY_DUPLICATES_TABLE = "legacy_duplicate_records"
+
+
+def table_names(conn: sqlite3.Connection) -> set:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    return {r["name"] for r in rows}
+
+
+def _set_aside_legacy_duplicates(conn: sqlite3.Connection) -> None:
+    """Rename a session-era duplicate_records table (it has a session_id
+    column) and drop its indexes, whose names would clash with the new ones."""
+    if "duplicate_records" not in table_names(conn):
+        return
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(duplicate_records)").fetchall()}
+    if "session_id" not in cols:
+        return
+    conn.execute(f"ALTER TABLE duplicate_records RENAME TO {LEGACY_DUPLICATES_TABLE}")
+    idx_rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+        (LEGACY_DUPLICATES_TABLE,),
+    ).fetchall()
+    for r in idx_rows:
+        conn.execute(f'DROP INDEX IF EXISTS "{r["name"]}"')
 
 
 def init_db() -> None:
     """Create schema and indexes (idempotent)."""
+    with db_write() as conn:
+        _set_aside_legacy_duplicates(conn)
     with db_write() as conn:
         conn.executescript(_SCHEMA_SQL)
     # Rebuild query-planner statistics so new indexes are used.

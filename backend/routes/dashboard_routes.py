@@ -1,90 +1,107 @@
 from __future__ import annotations
 
-import re
 from collections import defaultdict
-from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 
 from core.auth import CurrentUser, get_current_user
 from core.database import db_read
+from core.dataset import retention_info
 from core.duplicate_detection import DEFAULT_RULES
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
 
-def _active_session_id() -> int | None:
-    with db_read() as conn:
-        row = conn.execute(
-            "SELECT id FROM upload_sessions WHERE is_active = 1 ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-    return int(row["id"]) if row else None
+def _pct(part: int, whole: int) -> float:
+    return round((part / whole * 100) if whole else 0.0, 2)
 
 
 @router.get("/stats")
 def stats(user: CurrentUser = Depends(get_current_user)):
-    sid = _active_session_id()
-    if sid is None:
-        return {
-            "session": None,
-            "totals": {"files": 0, "total_records": 0, "duplicates": 0, "clean": 0, "duplicate_pct": 0.0},
-            "by_source": [],
-            "by_rule": [],
-            "by_action": [],
-            "rules": [{"name": r["name"], "description": r["description"]} for r in DEFAULT_RULES],
-        }
-
+    """Statistics across the whole shared dataset (every team's files)."""
     with db_read() as conn:
-        session = conn.execute(
-            "SELECT id, created_at, label, total_records, duplicate_count FROM upload_sessions WHERE id = ?",
-            (sid,),
+        by_file_rows = conn.execute(
+            """
+            WITH rc AS (SELECT file_id, COUNT(*) AS c FROM records GROUP BY file_id),
+                 dc AS (SELECT file_id, COUNT(*) AS c FROM duplicate_records GROUP BY file_id)
+            SELECT f.id, f.filename, f.source_name, f.uploaded_at, f.uploaded_by_name,
+                   COALESCE(rc.c, 0) AS total, COALESCE(dc.c, 0) AS duplicates
+              FROM uploaded_files f
+              LEFT JOIN rc ON rc.file_id = f.id
+              LEFT JOIN dc ON dc.file_id = f.id
+            """
+        ).fetchall()
+
+        by_uploader_rows = conn.execute(
+            """
+            WITH rc AS (SELECT file_id, COUNT(*) AS c FROM records GROUP BY file_id),
+                 dc AS (SELECT file_id, COUNT(*) AS c FROM duplicate_records GROUP BY file_id)
+            SELECT COALESCE(f.uploaded_by_name, 'unknown') AS name, COUNT(*) AS files,
+                   COALESCE(SUM(rc.c), 0) AS records, COALESCE(SUM(dc.c), 0) AS duplicates,
+                   MAX(f.uploaded_at) AS last_upload
+              FROM uploaded_files f
+              LEFT JOIN rc ON rc.file_id = f.id
+              LEFT JOIN dc ON dc.file_id = f.id
+             GROUP BY COALESCE(f.uploaded_by_name, 'unknown')
+             ORDER BY records DESC
+            """
+        ).fetchall()
+
+        # Records and duplicates per invoice month (rows whose Invoice Date
+        # could not be parsed are grouped under "Unknown").
+        month_rows = conn.execute(
+            """
+            SELECT COALESCE(substr(r.invoice_date_iso, 1, 7), 'Unknown') AS month,
+                   COUNT(*) AS total, COUNT(d.id) AS duplicates
+              FROM records r LEFT JOIN duplicate_records d ON d.id = r.id
+             GROUP BY month ORDER BY month
+            """
+        ).fetchall()
+
+        date_range = conn.execute(
+            "SELECT MIN(invoice_date_iso) AS oldest, MAX(invoice_date_iso) AS newest FROM records"
+        ).fetchone()
+        last_upload = conn.execute(
+            "SELECT filename, uploaded_at, uploaded_by_name FROM uploaded_files ORDER BY uploaded_at DESC, id DESC LIMIT 1"
         ).fetchone()
 
-        sources = conn.execute(
-            "SELECT source_name, filename, record_count, column_count, size_bytes FROM source_files WHERE session_id = ?",
-            (sid,),
-        ).fetchall()
-
-        combined_totals = conn.execute(
-            "SELECT source_file_name AS src, COUNT(*) AS c FROM combined_records WHERE session_id = ? GROUP BY source_file_name",
-            (sid,),
-        ).fetchall()
-
-        dup_by_src = conn.execute(
-            "SELECT source_file_name AS src, COUNT(*) AS c FROM duplicate_records WHERE session_id = ? GROUP BY source_file_name",
-            (sid,),
-        ).fetchall()
-
-        dup_rules_rows = conn.execute(
-            "SELECT broken_rules FROM duplicate_records WHERE session_id = ?",
-            (sid,),
-        ).fetchall()
-
+        dup_rules_rows = conn.execute("SELECT broken_rules FROM duplicate_records").fetchall()
         dup_actions = conn.execute(
-            "SELECT action, COUNT(*) AS c FROM duplicate_records WHERE session_id = ? GROUP BY action",
-            (sid,),
+            "SELECT action, COUNT(*) AS c FROM duplicate_records GROUP BY action"
         ).fetchall()
 
-        total_dupes = conn.execute(
-            "SELECT COUNT(*) AS c FROM duplicate_records WHERE session_id = ?", (sid,),
-        ).fetchone()["c"]
-
-    combined_map = {r["src"]: r["c"] for r in combined_totals}
-    dup_map = {r["src"]: r["c"] for r in dup_by_src}
-
-    by_source = []
-    total_records_all = 0
-    for src, total in combined_map.items():
-        dc = int(dup_map.get(src, 0))
-        by_source.append({
-            "source": src,
-            "total": int(total),
+    by_file = []
+    total_records = 0
+    total_dupes = 0
+    for r in by_file_rows:
+        total, dc = int(r["total"]), int(r["duplicates"])
+        by_file.append({
+            "file_id": r["id"],
+            "source": r["filename"],
+            "uploaded_at": r["uploaded_at"],
+            "uploaded_by": r["uploaded_by_name"],
+            "total": total,
             "duplicates": dc,
-            "clean": int(total) - dc,
-            "duplicate_pct": round((dc / total * 100) if total else 0.0, 2),
+            "clean": total - dc,
+            "duplicate_pct": _pct(dc, total),
         })
-        total_records_all += int(total)
-    by_source.sort(key=lambda x: x["duplicates"], reverse=True)
+        total_records += total
+        total_dupes += dc
+    by_file.sort(key=lambda x: x["duplicates"], reverse=True)
+
+    by_uploader = [
+        {
+            "name": r["name"], "files": int(r["files"]), "records": int(r["records"]),
+            "duplicates": int(r["duplicates"]), "last_upload": r["last_upload"],
+        }
+        for r in by_uploader_rows
+    ]
+
+    by_month = [
+        {"month": r["month"], "total": int(r["total"]), "duplicates": int(r["duplicates"]),
+         "clean": int(r["total"]) - int(r["duplicates"])}
+        for r in month_rows
+    ]
 
     # Rules breakdown
     rule_counts: dict = defaultdict(int)
@@ -93,8 +110,7 @@ def stats(user: CurrentUser = Depends(get_current_user)):
         s = r["broken_rules"] or ""
         for entry in s.split(";"):
             if ":" in entry:
-                rule_name = entry.split(":", 1)[0]
-                rule_counts[rule_name] += 1
+                rule_counts[entry.split(":", 1)[0]] += 1
 
     by_rule = [
         {"name": name, "description": rule_desc.get(name, name), "count": int(rule_counts.get(name, 0))}
@@ -104,19 +120,24 @@ def stats(user: CurrentUser = Depends(get_current_user)):
 
     by_action = [{"action": r["action"], "count": int(r["c"])} for r in dup_actions]
 
-    dup_pct = round((total_dupes / total_records_all * 100) if total_records_all else 0.0, 2)
-
     return {
-        "session": dict(session) if session else None,
-        "sources": [dict(s) for s in sources],
         "totals": {
-            "files": len(sources),
-            "total_records": total_records_all,
-            "duplicates": int(total_dupes),
-            "clean": total_records_all - int(total_dupes),
-            "duplicate_pct": dup_pct,
+            "files": len(by_file),
+            "contributors": len(by_uploader),
+            "total_records": total_records,
+            "duplicates": total_dupes,
+            "clean": total_records - total_dupes,
+            "duplicate_pct": _pct(total_dupes, total_records),
         },
-        "by_source": by_source,
+        "retention": {
+            **retention_info(),
+            "oldest_invoice_date": date_range["oldest"],
+            "newest_invoice_date": date_range["newest"],
+        },
+        "last_upload": dict(last_upload) if last_upload else None,
+        "by_source": by_file,
+        "by_uploader": by_uploader,
+        "by_month": by_month,
         "by_rule": by_rule,
         "by_action": by_action,
         "rules": [{"name": r["name"], "description": r["description"]} for r in DEFAULT_RULES],

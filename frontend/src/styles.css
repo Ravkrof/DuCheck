@@ -79,9 +79,10 @@ button {
 
 .topbar nav {
   display: flex; gap: 4px; height: 100%;
+  min-width: 0; overflow-x: auto; scrollbar-width: none;
 }
 .topbar nav a {
-  display: flex; align-items: center; padding: 0 16px;
+  display: flex; align-items: center; padding: 0 16px; white-space: nowrap;
   color: var(--text-muted);
   border-bottom: 2px solid transparent;
   font-weight: 500;
@@ -89,6 +90,12 @@ button {
 }
 .topbar nav a:hover { color: var(--brand); text-decoration: none; }
 .topbar nav a.active { color: var(--brand); border-bottom-color: var(--brand); font-weight: 600; }
+.topbar .brand, .user-menu { flex-shrink: 0; }
+@media (max-width: 1280px) {
+  .topbar { gap: 12px; padding: 0 16px; }
+  .topbar nav a { padding: 0 10px; }
+  .topbar .product-name .subtitle, .user-meta { display: none !important; }
+}
 
 .user-menu {
   display: flex; align-items: center; gap: 10px;

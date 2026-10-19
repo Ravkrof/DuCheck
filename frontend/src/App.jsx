@@ -3,6 +3,7 @@ import { Routes, Route, Navigate, NavLink, useNavigate } from 'react-router-dom'
 import { useAuth } from './context/AuthContext.jsx';
 import Login from './pages/Login.jsx';
 import Upload from './pages/Upload.jsx';
+import Files from './pages/Files.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import DuplicateRecords from './pages/DuplicateRecords.jsx';
 import AuditLog from './pages/AuditLog.jsx';
@@ -25,6 +26,7 @@ function AppShell({ children }) {
         </div>
         <nav>
           <NavLink to="/" end className={({ isActive }) => (isActive ? 'active' : '')}>Upload</NavLink>
+          <NavLink to="/files" className={({ isActive }) => (isActive ? 'active' : '')}>Files</NavLink>
           <NavLink to="/dashboard" className={({ isActive }) => (isActive ? 'active' : '')}>Dashboard</NavLink>
           <NavLink to="/records" className={({ isActive }) => (isActive ? 'active' : '')}>Duplicate Records</NavLink>
           <NavLink to="/audit" className={({ isActive }) => (isActive ? 'active' : '')}>Audit Log</NavLink>
@@ -34,8 +36,8 @@ function AppShell({ children }) {
         </nav>
         <div className="spacer" />
         <div className="user-menu">
-          <div className="user-avatar">{initials}</div>
-          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
+          <div className="user-avatar" title={`${user?.username} (${user?.role})`}>{initials}</div>
+          <div className="user-meta" style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
             <span style={{ fontSize: 13, fontWeight: 600 }}>{user?.username}</span>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{user?.role}</span>
           </div>
@@ -72,6 +74,7 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<Login />} />
       <Route path="/" element={<PrivateRoute><Upload /></PrivateRoute>} />
+      <Route path="/files" element={<PrivateRoute><Files /></PrivateRoute>} />
       <Route path="/dashboard" element={<PrivateRoute><Dashboard /></PrivateRoute>} />
       <Route path="/records" element={<PrivateRoute><DuplicateRecords /></PrivateRoute>} />
       <Route path="/audit" element={<PrivateRoute><AuditLog /></PrivateRoute>} />
